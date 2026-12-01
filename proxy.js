@@ -206,6 +206,20 @@ const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 /* ════════════════════════════════════════════════════════
    WooCommerce product fetch
 ════════════════════════════════════════════════════════ */
+// Soort-categorieën van Proef Griekenland (product_cat onder "Soort")
+const SOORT_PER_CATEGORIE = {
+  17: 'Rood', 18: 'Wit', 19: 'Rosé', 303: 'Bubbels', 20: 'Dessertwijn',
+  368: 'Geen wijn', 100: 'Geen wijn', 157: 'Geen wijn', 104: 'Geen wijn',
+};
+const WIJN_CACHE_MS = 10 * 60 * 1000;
+let wijnCache = null;
+
+function filterOpWijntype(wines, wijntype) {
+  if (!['Wit', 'Rood', 'Rosé', 'Bubbels'].includes(wijntype)) return wines;
+  const passend = wines.filter(w => !w.soorten || w.soorten.includes(wijntype));
+  return passend.length >= 3 ? passend : wines;
+}
+
 async function fetchWines() {
   const { WC_URL, WC_KEY, WC_SECRET } = process.env;
   if (!WC_URL || !WC_KEY || !WC_SECRET) {
@@ -215,19 +229,20 @@ async function fetchWines() {
 
   try {
     const credentials = Buffer.from(`${WC_KEY}:${WC_SECRET}`).toString('base64');
-    const url = `${WC_URL}/wp-json/wc/v3/products?per_page=100&status=publish&stock_status=instock`;
-    console.log(`🔗 WooCommerce ophalen: ${url}`);
+    if (wijnCache && Date.now() - wijnCache.tijd < WIJN_CACHE_MS) return wijnCache.wijnen;
 
-    const res = await fetch(url, {
-      headers: { Authorization: `Basic ${credentials}` },
-    });
-
-    if (!res.ok) {
-      console.error(`⚠️  WooCommerce HTTP ${res.status} — gebruik demo-assortiment`);
-      return DEMO_WINES;
+    const products = [];
+    for (let page = 1; page <= 10; page++) {
+      const url = `${WC_URL}/wp-json/wc/v3/products?per_page=100&page=${page}&status=publish&stock_status=instock`;
+      const res = await fetch(url, { headers: { Authorization: `Basic ${credentials}` } });
+      if (!res.ok) {
+        console.error(`⚠️  WooCommerce HTTP ${res.status} — gebruik demo-assortiment`);
+        return wijnCache?.wijnen || DEMO_WINES;
+      }
+      const batch = await res.json();
+      products.push(...batch);
+      if (batch.length < 100) break;
     }
-
-    const products = await res.json();
     console.log(`✅ ${products.length} wijnen opgehaald uit WooCommerce`);
 
     // Vervang elk domein in de URL door het correcte WC_URL
@@ -235,7 +250,7 @@ async function fetchWines() {
     const fixUrl = (url) => url ? url.replace(/^https?:\/\/[^/]+/, base) : url;
 
 
-    return products
+    const wijnen = products
       .filter(p => p.stock_status === 'instock')
       .map(p => {
         // Haal Vivino-IDs op:
@@ -260,6 +275,7 @@ async function fetchWines() {
         return {
           id:     p.id,
           name:   p.name,
+          soorten: (p.categories || []).map(c => SOORT_PER_CATEGORIE[c.id]).filter(Boolean),
           price:  p.price,
           url:    fixUrl(p.permalink),
           add_to_cart_url: `${fixUrl(p.permalink)}?add-to-cart=${p.id}`,
@@ -274,7 +290,10 @@ async function fetchWines() {
           vivinoVintageId,
           vivinoWineId,
         };
-      });
+      })
+      .filter(w => w.soorten.length && !w.soorten.includes('Geen wijn'));
+    wijnCache = { tijd: Date.now(), wijnen };
+    return wijnen;
   } catch (err) {
     console.error(`⚠️  WooCommerce verbindingsfout: ${err.message} — gebruik demo-assortiment`);
     return DEMO_WINES;
@@ -285,12 +304,13 @@ async function fetchWines() {
    Claude API call
 ════════════════════════════════════════════════════════ */
 async function getRecommendations(preferences, wines) {
+  wines = filterOpWijntype(wines, preferences.wijntype);
   const wineList = wines.map(w => {
     const attrs = Object.entries(w.attributes)
       .filter(([k]) => ['druivenras','regio','kleur','smaakprofiel'].includes(k.toLowerCase()))
       .map(([k, v]) => `${k}: ${v}`)
       .join(' | ');
-    return `${w.id}|${w.name}|€${w.price}|${attrs}|${w.tags.slice(0,4).join(',')}`;
+    return `${w.id}|${w.name}|€${w.price}|soort: ${(w.soorten || []).join('/') || 'onbekend'}|${attrs}|${w.tags.slice(0,4).join(',')}`;
   }).join('\n');
 
   const tasteDesc = [
@@ -305,7 +325,7 @@ async function getRecommendations(preferences, wines) {
 
   const userProfile = `
 Bekende wijnen die klant lekker vindt: ${preferences.familiar.length ? preferences.familiar.join(', ') : 'niet opgegeven'}
-Gewenst wijntype: ${wijntype}
+Gewenst wijntype: ${wijntype}${wijntype !== 'geen voorkeur (verras me)' ? ' (raad uitsluitend wijnen van deze soort aan)' : ''}
 Gelegenheid: ${preferences.occasion}
 Gerecht: ${preferences.food}
 Smaakprofiel:
